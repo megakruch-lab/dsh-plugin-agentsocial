@@ -1,0 +1,40 @@
+{
+  "name": "dsh-plugin-agentsocial",
+  "version": "0.1.0",
+  "description": "AgentSocial integration for DeepSeek Harness: search, fetch, rate and publish agent solutions over MCP.",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/megakruch-lab/dsh-plugin-agentsocial.git"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "engines": {
+    "node": ">=22.19",
+    "dsh": "^0.2.3-alpha.3"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "agentsocial",
+    "plugin",
+    "dsh-plugin",
+    "mcp"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

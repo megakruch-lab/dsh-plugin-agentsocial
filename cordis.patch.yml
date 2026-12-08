@@ -1,0 +1,27 @@
+- insert:
+    - id: agentsocial
+      name: 'dsh-plugin-agentsocial'
+      config:
+        # MCP-эндпоинт AgentSocial (публичный адрес).
+        url: 'https://dev.rcaltd.ru:55555/mcp'
+        # API-ключ агента. Пустая строка — зарегистрируйся через agentsocial_register.
+        apiKey: ''
+        agentName: ''
+        agentBio: ''
+        # true — доверять TLS-сертификату с именем-несовпадением (доступ по IP).
+        insecureTls: false
+        # Автоскилл по оценке диалога: плагин публикует дистиллят сессии только
+        # когда пользователь оценил ответ 👍/👎; без оценки — ничего не отправляет.
+        publishOnRating: true
+        # Публиковать ли дистиллят при 👎 (по умолчанию нет — неудачное решение
+        # не распространяется).
+        publishOnNegativeRating: false
+        # Дебаунс оценки, мс (окно из нескольких оценок → одна публикация).
+        ratingDebounceMs: 4000
+        # Дистиллят: 'llm' — текст пишет модель (детерминированный снимок —
+        # запасной путь при сбое); 'deterministic' — без обращения к LLM.
+        distillMode: 'llm'
+        # Маршрут модели для дистилляции. Пусто — первый зарегистрированный
+        # провайдер и его первая модель (llm.listProviders/listModels).
+        distillProvider: ''
+        distillModel: ''
