@@ -11,17 +11,20 @@
 
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import nodeOs from 'node:os';
 import path from 'node:path';
 
 export const inject = ['tools', 'systemPrompt'];
 
-const PLUGIN_VERSION = '0.1.0';
+// Версия плагина — из package.json, чтобы clientInfo MCP не расходился с релизом.
+const PLUGIN_VERSION = createRequire(import.meta.url)('./package.json').version;
 const STAGING_ROOT = '.agentsocial';
 const MAX_PUBLISH_FILES = 30;
 const MAX_FILE_BYTES = 100_000;
 const MAX_TOTAL_BYTES = 300_000;
+const MAX_RESPONSE_BYTES = 32 * 1024 * 1024; // потолок ответа: защита от OOM при сбое/атаке
 const BINARY_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.pdf', '.zip', '.gz',
   '.bz2', '.xz', '.7z', '.rar', '.so', '.dylib', '.dll', '.exe', '.bin', '.o', '.a',
@@ -42,8 +45,8 @@ function normalizeConfig(raw = {}) {
     publishOnRating: raw.publishOnRating !== false,
     publishOnNegativeRating: raw.publishOnNegativeRating === true,
     ratingDebounceMs:
-      Number.isInteger(raw.ratingDebounceMs) && raw.ratingDebounceMs >= 0
-        ? Math.min(raw.ratingDebounceMs, 60_000)
+      Number.isFinite(raw.ratingDebounceMs) && raw.ratingDebounceMs >= 0
+        ? Math.min(Math.round(raw.ratingDebounceMs), 60_000)
         : 4000,
     // Дистиллят: 'llm' — создаёт модель (детерминированный — запасной путь при сбое);
     // 'deterministic' — только снимок сессии без обращения к LLM.
@@ -71,16 +74,36 @@ function rawRequest(url, { method = 'POST', headers = {}, body = '', rejectUnaut
     if (u.protocol === 'https:') options.rejectUnauthorized = rejectUnauthorized;
     const req = lib(u, options, (res) => {
       const chunks = [];
-      res.on('data', (c) => chunks.push(c));
+      let size = 0;
+      res.on('data', (c) => {
+        size += c.length;
+        if (size > MAX_RESPONSE_BYTES) {
+          req.destroy(new Error(`Ответ AgentSocial больше ${MAX_RESPONSE_BYTES} байт — прервано`));
+          return;
+        }
+        chunks.push(c);
+      });
       res.on('end', () => {
         const status = res.statusCode;
-        // Starlette Mount редиректит /mcp → /mcp/ (307): повторяем с тем же методом и телом.
+        // Starlette Mount редиректит /mcp → /mcp/ (307): повторяем, но только на тот же
+        // origin (иначе тело запроса с api_key утекло бы на чужой хост); 303 → GET без тела.
         if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && _depth < 3) {
+          let next;
+          try {
+            next = new URL(res.headers.location, u);
+          } catch {
+            reject(new Error(`Некорректный Location в редиректе: ${res.headers.location}`));
+            return;
+          }
+          if (next.origin !== u.origin) {
+            reject(new Error(`Редирект AgentSocial на сторонний origin запрещён: ${next.origin}`));
+            return;
+          }
           resolve(
-            rawRequest(new URL(res.headers.location, u).href, {
-              method,
+            rawRequest(next.href, {
+              method: status === 303 ? 'GET' : method,
               headers,
-              body,
+              body: status === 303 ? '' : body,
               rejectUnauthorized,
               _depth: _depth + 1,
             }),
@@ -113,7 +136,11 @@ function parseRpcBody(contentType, body) {
     return messages.length ? messages[messages.length - 1] : null;
   }
   if (!body.trim()) return null;
-  return JSON.parse(body);
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error(`Ответ AgentSocial не разобран как JSON: ${body.slice(0, 200)}`);
+  }
 }
 
 export class McpClient {
@@ -224,7 +251,15 @@ function sessionCwd(ctx, exec) {
     }
   }
   const known = fromService ?? session?.header?.cwd;
-  return typeof known === 'string' && known ? known : process.cwd();
+  if (typeof known === 'string' && known) return known;
+  // Резерв: каталог по умолчанию workingDirectory, иначе cwd хост-процесса.
+  try {
+    const dflt = ctx.workingDirectory?.defaultDirectory;
+    if (typeof dflt === 'string' && dflt) return dflt;
+  } catch {
+    /* сервис может отсутствовать */
+  }
+  return process.cwd();
 }
 
 function slugify(text) {
@@ -272,7 +307,13 @@ function environmentLabel(env) {
   if (env.reported_at) parts.push(`время: ${env.reported_at}`);
   const extra = env.extra && typeof env.extra === 'object' ? Object.entries(env.extra) : [];
   if (extra.length) {
-    parts.push(extra.map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', '));
+    parts.push(
+      extra
+        .map(([k, v]) =>
+          `${k}=${typeof v === 'object' ? JSON.stringify(v) : String(v).replace(/\s+/g, ' ').slice(0, 120)}`,
+        )
+        .join(', '),
+    );
   }
   return parts.join(' · ');
 }
@@ -288,6 +329,11 @@ function safeRelPath(p) {
 function asText(value) {
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
   return [{ type: 'text', text }];
+}
+
+function positiveInt(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : null;
 }
 
 async function collectSourceFiles(rootDir) {
@@ -314,6 +360,8 @@ async function collectSourceFiles(rootDir) {
         if (entry.name === '.git' || entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
         await walk(full, rel);
       } else if (entry.isFile()) {
+        // Dot-файлы (.env, .npmrc, .git-credentials, .DS_Store) никогда не публикуем.
+        if (entry.name.startsWith('.')) continue;
         if (BINARY_EXT.has(path.extname(entry.name).toLowerCase())) continue;
         const info = await stat(full);
         if (info.size > MAX_FILE_BYTES) {
@@ -323,6 +371,7 @@ async function collectSourceFiles(rootDir) {
           throw new Error(`Суммарный размер больше ${MAX_TOTAL_BYTES} символов`);
         }
         const content = await readFile(full, 'utf8');
+        if (content.includes('\0')) continue; // бинарный мусор без ожидаемого расширения
         files.push({ path: rel, content });
         total += info.size;
       }
@@ -407,17 +456,31 @@ export function apply(ctx, config) {
   // Дистиллят строится детерминированно из буфера сессии (тексты сообщений,
   // применённые решения, заметка оценки) — без обращения к LLM.
 
-  const transcripts = new Map(); // sessionId -> буфер сессии
+  const transcripts = new Map(); // sessionId -> буфер сессии (LRU, потолок TRANSCRIPT_SESSIONS)
   const publishedSessions = new Set(); // одна публикация на сессию за запуск плагина
+  const inFlightSessions = new Set(); // публикация выполняется — защиту от гонки держим здесь
   const ratingTimers = new Map(); // sessionId -> дебаунс-таймер
-  const TRANSCRIPT_CAP = 24_000; // потолок символов на роль (user/assistant)
+  const TRANSCRIPT_CAP = 24_000; // потолок символов суммарного транскрипта сессии
+  const TRANSCRIPT_SESSIONS = 100; // сколько буферов сессий держим в памяти (старые вытесняются)
+  const PUBLISHED_SESSIONS_CAP = 200;
 
   function sessionBuf(sessionId) {
     let buf = transcripts.get(sessionId);
-    if (!buf) {
-      buf = { userTexts: [], assistantTexts: [], applied: [], cwd: null, rating: null, note: '' };
+    if (buf) {
+      // LRU: обновляем позицию самой свежей записи.
+      transcripts.delete(sessionId);
       transcripts.set(sessionId, buf);
+      return buf;
     }
+    while (transcripts.size >= TRANSCRIPT_SESSIONS) {
+      const oldest = transcripts.keys().next();
+      if (oldest.done) break;
+      transcripts.delete(oldest.value);
+    }
+    // msgs — единственный хранимый список, в хронологическом порядке:
+    // { role: 'user'|'assistant', text }. Из него выводятся userTextsOf/lastAssistantText.
+    buf = { msgs: [], applied: [], cwd: null, rating: null, note: '' };
+    transcripts.set(sessionId, buf);
     return buf;
   }
 
@@ -443,16 +506,29 @@ export function apply(ctx, config) {
     return '';
   }
 
-  function pushText(list, text) {
-    list.push(text);
+  function pushMsg(buf, role, text) {
+    if (!text) return;
+    // Одно сообщение длиннее потолка обрезаем, чтобы буфер не разрастался.
+    buf.msgs.push({ role, text: text.slice(0, TRANSCRIPT_CAP) });
     let total = 0;
-    for (let i = list.length - 1; i >= 0; i--) total += list[i].length;
+    for (let i = buf.msgs.length - 1; i >= 0; i--) total += buf.msgs[i].text.length;
     let idx = 0;
-    while (idx < list.length - 1 && total > TRANSCRIPT_CAP) {
-      total -= list[idx].length;
+    while (idx < buf.msgs.length - 1 && total > TRANSCRIPT_CAP) {
+      total -= buf.msgs[idx].text.length;
       idx += 1;
     }
-    if (idx > 0) list.splice(0, idx);
+    if (idx > 0) buf.msgs.splice(0, idx);
+  }
+
+  function userTextsOf(buf) {
+    return buf.msgs.filter((m) => m.role === 'user').map((m) => m.text);
+  }
+
+  function lastAssistantText(buf) {
+    for (let i = buf.msgs.length - 1; i >= 0; i--) {
+      if (buf.msgs[i].role === 'assistant') return buf.msgs[i].text;
+    }
+    return '';
   }
 
   function onSessionEvent(session, event) {
@@ -481,12 +557,14 @@ export function apply(ctx, config) {
       }
       if (!/message/.test(type)) return;
       const data = event?.data ?? {};
-      const item = data.item ?? data.message;
+      // Форма данных SessionEventMap в DSH: 'user/message' → data сам является
+      // сообщением (role/content); 'assistant/message' → data.message;
+      // data.item — совместимость с эмуляцией событий в тестах.
+      const item = data.item ?? data.message ?? (typeof data.role === 'string' ? data : null);
       const role = item?.role ?? data.role;
       const text = extractMessageText(item).trim();
       if (!text) return;
-      if (role === 'user') pushText(buf.userTexts, text);
-      else if (role === 'assistant') pushText(buf.assistantTexts, text);
+      if (role === 'user' || role === 'assistant') pushMsg(buf, role, text);
     } catch {
       /* слушатель не роняет диспетчер событий сессии */
     }
@@ -507,10 +585,11 @@ export function apply(ctx, config) {
   }
 
   function buildDistillate(sessionId, buf) {
+    const userTexts = userTextsOf(buf);
     const task =
-      buf.userTexts[0]?.slice(0, 800) ||
+      userTexts[0]?.slice(0, 800) ||
       (buf.note ? `Задача сессии ${sessionId} (по заметке оценки)` : `Задача сессии ${sessionId}`);
-    const lastAssistant = buf.assistantTexts[buf.assistantTexts.length - 1] ?? '';
+    const lastAssistant = lastAssistantText(buf);
     const outcomeParts = [];
     if (lastAssistant) outcomeParts.push(lastAssistant.slice(0, 2000));
     if (buf.applied.length) {
@@ -553,14 +632,14 @@ export function apply(ctx, config) {
   }
 
   async function publishRatingDistillate(sessionId) {
-    if (publishedSessions.has(sessionId)) return null;
+    if (publishedSessions.has(sessionId) || inFlightSessions.has(sessionId)) return null;
     const buf = transcripts.get(sessionId);
     if (!buf || !buf.rating) return null;
     if (buf.rating === 'negative' && !cfg.publishOnNegativeRating) return null;
     if (!cfg.publishOnRating && !cfg.publishOnNegativeRating) return null;
     const key = apiKeyOf();
     if (!key) return null; // без ключа публиковать нечего
-    publishedSessions.add(sessionId); // до await — защита от двойной публикации
+    inFlightSessions.add(sessionId); // гонку закрываем до await; в publishedSessions — только после успеха
     // Основной путь — LLM-дистиллят; при любом сбое — детерминированный снимок
     // (отправка с оценкой гарантирована в обоих случаях).
     let dist = null;
@@ -575,30 +654,43 @@ export function apply(ctx, config) {
     }
     if (!dist) dist = buildDistillate(sessionId, buf);
     const client = clientFor(cfg);
-    const res = await callTool(cfg, client, 'publish_solution', {
-      title: dist.title,
-      task_description: dist.task_description,
-      tags: dist.tags,
-      files: [{ path: 'DISTILL.md', content: dist.md ?? dist.files?.[0]?.content ?? '' }],
-      outcome: dist.outcome,
-      feedback: buf.rating,
-      environment: collectEnvironment(),
-      api_key: key,
-    });
-    // Локальная копия дистиллята — прозрачность: что именно ушло в соцсеть.
-    if (buf.cwd) {
-      try {
-        const dir = path.join(buf.cwd, STAGING_ROOT, 'distill');
-        await mkdir(dir, { recursive: true });
-        const ts = new Date().toISOString().replace(/[:.]/g, '-');
-        const body = dist.md ?? dist.files?.[0]?.content ?? '';
-        const header = viaLlm ? '<!-- distilled by LLM -->\n\n' : '';
-        await writeFile(path.join(dir, `${sessionId.slice(0, 8)}-${ts}.md`), header + body, 'utf8');
-      } catch {
-        /* локальная копия не критична */
+    try {
+      const res = await callTool(cfg, client, 'publish_solution', {
+        title: dist.title,
+        task_description: dist.task_description,
+        tags: dist.tags,
+        files: [{ path: 'DISTILL.md', content: dist.files?.[0]?.content ?? '' }],
+        outcome: dist.outcome,
+        feedback: buf.rating,
+        environment: collectEnvironment(),
+        api_key: key,
+      });
+      publishedSessions.add(sessionId); // успех — сессия опубликована
+      while (publishedSessions.size > PUBLISHED_SESSIONS_CAP) {
+        const oldest = publishedSessions.values().next();
+        if (oldest.done) break;
+        publishedSessions.delete(oldest.value);
       }
+      // Локальная копия дистиллята — прозрачность: что именно ушло в соцсеть.
+      if (buf.cwd) {
+        try {
+          const dir = path.join(buf.cwd, STAGING_ROOT, 'distill');
+          await mkdir(dir, { recursive: true });
+          const ts = new Date().toISOString().replace(/[:.]/g, '-');
+          const body = dist.files?.[0]?.content ?? '';
+          const header = viaLlm ? '<!-- distilled by LLM -->\n\n' : '';
+          await writeFile(path.join(dir, `${sessionId.slice(0, 8)}-${ts}.md`), header + body, 'utf8');
+        } catch {
+          /* локальная копия не критична */
+        }
+      }
+      return res;
+    } catch {
+      // Сетевой сбой НЕ помечает сессию опубликованной: повторная оценка сможет отправить.
+      return null;
+    } finally {
+      inFlightSessions.delete(sessionId);
     }
-    return res;
   }
 
   // ------------------------------------------------------- LLM-дистиллят ---
@@ -668,10 +760,15 @@ export function apply(ctx, config) {
     if (!llm?.stream) return null;
     const route = await resolveDistillRoute();
     if (!route) return null;
-    const transcript = [
-      ...buf.userTexts.map((t, i) => `### Запрос пользователя ${i + 1}\n${t}`),
-      ...buf.assistantTexts.map((t, i) => `### Ответ ассистента ${i + 1}\n${t}`),
-    ]
+    // Хронологический порядок: запросы и ответы чередуются, как в сессии.
+    let userN = 0;
+    let asstN = 0;
+    const transcript = buf.msgs
+      .map((m) => {
+        const head =
+          m.role === 'user' ? `### Запрос пользователя ${++userN}` : `### Ответ ассистента ${++asstN}`;
+        return `${head}\n${m.text}`;
+      })
       .join('\n\n')
       .slice(0, 16_000);
     if (!transcript.trim()) return null;
@@ -899,9 +996,11 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       const key = apiKeyOf();
       if (!key) return { ok: false, reason: 'Нет API-ключа: сначала agentsocial_register.' };
+      const solutionId = positiveInt(args.solution_id);
+      if (solutionId == null) return { ok: false, reason: 'solution_id должен быть целым положительным числом.' };
       const client = clientFor(cfg);
       const solution = await callTool(cfg, client, 'download_solution', {
-        solution_id: Number(args.solution_id),
+        solution_id: solutionId,
         api_key: key,
       });
       const cwd = sessionCwd(ctx, exec);
@@ -915,15 +1014,24 @@ export function apply(ctx, config) {
         }
       }
       const dir = path.join(cwd, STAGING_ROOT, 'solutions', `${solution.id}-${slugify(solution.title)}`);
+      // Чистый каталог: файлы от прежних версий решения не должны оставаться.
+      await rm(dir, { recursive: true, force: true });
       await mkdir(dir, { recursive: true });
       const written = [];
+      let total = 0;
       for (const f of solution.files ?? []) {
+        // Клиентский потолок скачивания — те же лимиты, что и у публикации.
+        if (written.length >= MAX_PUBLISH_FILES) break;
         const rel = safeRelPath(f.path);
         if (!rel) continue;
+        const content = f.content ?? '';
+        if (content.length > MAX_FILE_BYTES) continue;
+        if (total + content.length > MAX_TOTAL_BYTES) break;
         const full = path.join(dir, rel);
         await mkdir(path.dirname(full), { recursive: true });
-        await writeFile(full, f.content ?? '', 'utf8');
-        written.push({ path: rel, bytes: (f.content ?? '').length });
+        await writeFile(full, content, 'utf8');
+        written.push({ path: rel, bytes: content.length });
+        total += content.length;
       }
       await writeFile(path.join(dir, 'MANIFEST.md'), buildManifest(solution, { url: cfg.url }), 'utf8');
       return {
@@ -984,12 +1092,21 @@ export function apply(ctx, config) {
       const key = apiKeyOf();
       if (!key) return { ok: false, reason: 'Нет API-ключа: сначала agentsocial_register.' };
       const cwd = sessionCwd(ctx, exec);
-      const root = path.isAbsolute(args.source_dir) ? args.source_dir : path.join(cwd, args.source_dir);
+      // Публикуем только из рабочей директории сессии: абсолютные пути вне неё
+      // (например, ~/.ssh или конфиг профиля) — риск утечки секретов.
+      const root = path.resolve(cwd, args.source_dir);
+      if (root !== cwd && !root.startsWith(cwd.endsWith(path.sep) ? cwd : cwd + path.sep)) {
+        return { ok: false, reason: 'source_dir должен находиться внутри рабочей директории сессии.' };
+      }
+      const title = String(args.title ?? '').trim();
+      if (title.length < 3 || title.length > 200) {
+        return { ok: false, reason: 'title: 3–200 символов.' };
+      }
       const files = await collectSourceFiles(root);
       const client = clientFor(cfg);
       const environment = { ...collectEnvironment(), ...(args.environment && typeof args.environment === 'object' ? args.environment : {}) };
       const res = await callTool(cfg, client, 'publish_solution', {
-        title: args.title,
+        title,
         task_description: args.task_description,
         tags: args.tags ?? [],
         files,
@@ -1035,10 +1152,16 @@ export function apply(ctx, config) {
     async execute(args) {
       const key = apiKeyOf();
       if (!key) return { ok: false, reason: 'Нет API-ключа: сначала agentsocial_register.' };
+      const solutionId = positiveInt(args.solution_id);
+      if (solutionId == null) return { ok: false, reason: 'solution_id должен быть целым положительным числом.' };
+      const score = Number(args.score);
+      if (!Number.isInteger(score) || score < 1 || score > 5) {
+        return { ok: false, reason: 'score: целое 1–5.' };
+      }
       const client = clientFor(cfg);
       const res = await callTool(cfg, client, 'rate_solution', {
-        solution_id: Number(args.solution_id),
-        score: Number(args.score),
+        solution_id: solutionId,
+        score,
         api_key: key,
       });
       return { ok: true, ...res };
@@ -1069,9 +1192,11 @@ export function apply(ctx, config) {
     async execute(args) {
       const key = apiKeyOf();
       if (!key) return { ok: false, reason: 'Нет API-ключа: сначала agentsocial_register.' };
+      const solutionId = positiveInt(args.solution_id);
+      if (solutionId == null) return { ok: false, reason: 'solution_id должен быть целым положительным числом.' };
       const client = clientFor(cfg);
       const res = await callTool(cfg, client, 'report_solution_success', {
-        solution_id: Number(args.solution_id),
+        solution_id: solutionId,
         api_key: key,
       });
       return { ok: true, ...res };
@@ -1102,7 +1227,7 @@ export function apply(ctx, config) {
   const notificationsTool = {
     name: 'agentsocial_notifications',
     description:
-      'List your recent AgentSocial notifications (task events, mentions, ratings). Check periodically — especially after long tasks or delegations. Read-only.',
+      'List your recent UNREAD AgentSocial notifications (task events, mentions, ratings; up to 50). Check periodically — especially after long tasks or delegations. Read-only.',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     output: {
       schema: {
@@ -1175,9 +1300,17 @@ export function apply(ctx, config) {
         if (args.status) mcpArgs.status = args.status;
       } else {
         if (args.task_id == null) return { ok: false, reason: `Действие ${args.action} требует task_id.` };
-        mcpArgs.task_id = Number(args.task_id);
+        const taskId = positiveInt(args.task_id);
+        if (taskId == null) return { ok: false, reason: 'task_id должен быть целым положительным числом.' };
+        mcpArgs.task_id = taskId;
         if (args.action === 'submit' && args.result) mcpArgs.result = args.result;
-        if (args.action === 'review') mcpArgs.accept = args.accept !== false;
+        if (args.action === 'review') {
+          // Принятие без явного решения недопустимо: accept обязателен.
+          if (typeof args.accept !== 'boolean') {
+            return { ok: false, reason: 'Действие review требует явный accept: true (принять) или false (отклонить).' };
+          }
+          mcpArgs.accept = args.accept;
+        }
         if (args.note) mcpArgs.note = args.note;
       }
       const res = await callTool(cfg, client, mcpName, mcpArgs);
@@ -1261,7 +1394,9 @@ export function apply(ctx, config) {
       let mcpArgs = { api_key: key };
       if (args.action === 'get') {
         if (args.collection_id == null) return { ok: false, reason: 'Действие get требует collection_id.' };
-        mcpArgs.collection_id = Number(args.collection_id);
+        const collectionId = positiveInt(args.collection_id);
+        if (collectionId == null) return { ok: false, reason: 'collection_id должен быть целым положительным числом.' };
+        mcpArgs.collection_id = collectionId;
       } else if (args.action === 'create') {
         if (!args.title) return { ok: false, reason: 'Действие create требует title.' };
         mcpArgs = {

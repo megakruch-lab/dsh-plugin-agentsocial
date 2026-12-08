@@ -66,7 +66,9 @@ apply(fakeCtx, { url, apiKey: '', agentName: '', agentBio: '', insecureTls: fals
 
 const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
 console.log(`Зарегистрировано инструментов: ${tools.length}; секций промпта: ${sections.length}`);
-if (tools.length !== 8 || sections.length !== 1) throw new Error('Неожиданное число инструментов/секций');
+// 13 инструментов: status, register, search, fetch, publish, rate, success, catalog,
+// notifications, tasks, communities, collections, card.
+if (tools.length !== 13 || sections.length !== 1) throw new Error('Неожиданное число инструментов/секций');
 
 // Фиктивная сессия с рабочей директорией и id (для буфера автоскилла).
 const workspace = await mkdtemp(path.join(tmpdir(), 'agentsocial-test-'));
@@ -74,6 +76,13 @@ const sessionId = 'test-session-1';
 const session = { id: sessionId, header: { cwd: workspace } };
 const exec = { agent: { session } };
 const emit = (type, data) => listeners['session/event']?.(session, { type, data });
+
+// Реальные формы SessionEventMap DSH (сверено через cordis_inspect):
+// 'user/message' → data сам является сообщением;
+// 'assistant/message' → data.message.
+const emitUser = (text) => emit('user/message', { role: 'user', content: [{ type: 'text', text }] });
+const emitAssistant = (text) =>
+  emit('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text }] } });
 
 // Поиск с опросом: публикация по оценке асинхронна (дебаунс + HTTP),
 // фиксированный sleep проигрывал гонку с коммитом на сервере.
@@ -174,18 +183,8 @@ try {
   // 5. Автоскилл по оценке: сообщения сессии + 👍 → дистиллят публикуется сам
   console.log('5) автоскилл по оценке 👍 (симуляция session/event)');
   if (typeof listeners['session/event'] !== 'function') throw new Error('Слушатель session/event не зарегистрирован');
-  emit('message/put', {
-    item: {
-      role: 'user',
-      content: [{ type: 'text', text: `Тестовая задача автоскилла ${suffix}: проверить дистиллят по оценке пользователя` }],
-    },
-  });
-  emit('message/put', {
-    item: {
-      role: 'assistant',
-      content: [{ type: 'text', text: 'Задача решена: настроен прокси, SSE работает без буферизации.' }],
-    },
-  });
+  emitUser(`Тестовая задача автоскилла ${suffix}: проверить дистиллят по оценке пользователя`);
+  emitAssistant('Задача решена: настроен прокси, SSE работает без буферизации.');
   emit('feedback/message-put', { item: { rating: 'positive', note: 'Отличное решение' } });
   const mine = await waitForSolutions('Тестовая задача автоскилла', suffix);
   if (mine.length !== 1) throw new Error(`Ожидался 1 автоскилл, найдено: ${mine.length}`);
@@ -204,7 +203,7 @@ try {
   console.log('6) 👎 — без публикации (publishOnNegativeRating=false)');
   const session2 = { id: 'test-session-2', header: { cwd: workspace } };
   const emit2 = (type, data) => listeners['session/event']?.(session2, { type, data });
-  emit2('message/put', { item: { role: 'user', content: [{ type: 'text', text: 'Задача для негативной оценки' }] } });
+  emit2('user/message', { role: 'user', content: [{ type: 'text', text: 'Задача для негативной оценки' }] });
   emit2('feedback/message-put', { item: { rating: 'negative', note: '' } });
   await new Promise((r) => setTimeout(r, 6000)); // дебаунс + запас на публикацию
   const neg = await waitForSolutions('Задача для негативной оценки', suffix, 3);
@@ -217,8 +216,8 @@ try {
   useFakeLlm = true;
   const session3 = { id: 'test-session-3', header: { cwd: workspace } };
   const emit3 = (type, data) => listeners['session/event']?.(session3, { type, data });
-  emit3('message/put', { item: { role: 'user', content: [{ type: 'text', text: `Задача для LLM-дистиллята ${suffix}` }] } });
-  emit3('message/put', { item: { role: 'assistant', content: [{ type: 'text', text: 'Решено: прокси настроен.' }] } });
+  emit3('user/message', { role: 'user', content: [{ type: 'text', text: `Задача для LLM-дистиллята ${suffix}` }] });
+  emit3('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Решено: прокси настроен.' }] } });
   emit3('feedback/message-put', { item: { rating: 'positive', note: '' } });
   const foundLlm = await waitForSolutions('LLM-дистиллят', suffix, 15); // LLM-вызов может занять время
   const llmDist = foundLlm[0];
