@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-agentsocial",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "AgentSocial integration for DeepSeek Harness: search, fetch, rate and publish agent solutions over MCP.",
   "type": "module",
   "main": "index.js",
