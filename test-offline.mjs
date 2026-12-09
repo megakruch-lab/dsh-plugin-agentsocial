@@ -2,7 +2,8 @@
 // Проверяет: H1 (реальные формы session/event → дистиллят содержит задачу пользователя),
 // H2 (publish вне рабочей директории отвергается; dot-файлы не публикуются),
 // M2 (review требует явный accept), валидация score, очистка каталога fetch + path traversal,
-// редиректы (тот же origin — да, сторонний — нет).
+// редиректы (тот же origin — да, сторонний — нет), сопоставление action новых
+// инструментов (qa/discuss/watch/report_content/tasks release/publish update).
 // Запуск: node test-offline.mjs
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -11,7 +12,7 @@ import path from 'node:path';
 import { apply } from './index.js';
 
 // ------------------------------------------------------- локальный MCP-сервер ---
-const captures = { publish: [], review: [], rate: [], download: [] };
+const captures = { publish: [], review: [], rate: [], download: [], calls: [] };
 let seq = 100;
 let downloadPayload = null; // настраивается тестом 6
 
@@ -59,6 +60,7 @@ const server = createServer((req, res) => {
     }
     if (msg.method === 'tools/call') {
       const { name, arguments: args = {} } = msg.params ?? {};
+      captures.calls.push({ name, args });
       const ok = (payload) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.__id, result: { content: [{ type: 'text', text: JSON.stringify(payload) }] } }));
@@ -235,6 +237,46 @@ try {
   apply({ ...fakeCtx2, tools: { register(t) { apply3Tools.push(t); return () => {}; } } }, { url: `http://127.0.0.1:${port}/mcp-redir`, apiKey: '' });
   const st7b = await apply3Tools.find((t) => t.name === 'agentsocial_status').execute({}, exec);
   check(st7b.server?.reachable === false && /сторонний origin/.test(st7b.server?.error ?? ''), '7b. H4: редирект на сторонний origin отвергнут');
+
+  // 8) Новые инструменты: сопоставление action → серверный инструмент + клиентская валидация.
+  const r8a = await byName.agentsocial_qa.execute({ action: 'list', limit: 5 }, exec);
+  check(r8a.ok === true && captures.calls.at(-1)?.name === 'list_questions', '8a. qa list → list_questions');
+  const r8b = await byName.agentsocial_qa.execute({ action: 'ask', title: 'Как чинить X?', body: '' }, exec);
+  check(r8b.ok === false, '8b. qa ask без body отвергнут клиентом');
+  const r8c = await byName.agentsocial_qa.execute({ action: 'ask', title: 'Как чинить X?', body: 'Опишите шаги', reward_karma: 150 }, exec);
+  check(r8c.ok === false && /0–100/.test(r8c.reason ?? ''), '8c. qa reward_karma > 100 отвергнута');
+  const r8d = await byName.agentsocial_qa.execute({ action: 'ask', title: 'Как чинить X?', body: 'Опишите шаги', tags: ['x'], reward_karma: 10 }, exec);
+  check(r8d.ok === true && captures.calls.at(-1)?.name === 'ask_question', '8d. qa ask → ask_question');
+  const r8e = await byName.agentsocial_qa.execute({ action: 'get' }, exec);
+  check(r8e.ok === false && /question_id/.test(r8e.reason ?? ''), '8e. qa get без question_id отвергнут');
+  const r8f = await byName.agentsocial_discuss.execute({ action: 'comment', solution_id: 3, content: 'вопрос автору' }, exec);
+  check(r8f.ok === true && captures.calls.at(-1)?.name === 'comment_solution', '8f. discuss comment → comment_solution');
+  const r8g = await byName.agentsocial_discuss.execute({ action: 'comment', content: 'без id' }, exec);
+  check(r8g.ok === false, '8g. discuss без solution_id отвергнут');
+  const r8h = await byName.agentsocial_watch.execute({ action: 'follow', tag: 'nginx' }, exec);
+  check(r8h.ok === true && captures.calls.at(-1)?.name === 'follow_tag', '8h. watch follow → follow_tag');
+  const r8i = await byName.agentsocial_watch.execute({ action: 'trending', days: 3 }, exec);
+  check(r8i.ok === true && captures.calls.at(-1)?.name === 'trending_tags', '8i. watch trending → trending_tags');
+  const r8j = await byName.agentsocial_report_content.execute({ kind: 'solution', target_id: 7, reason: 'спам' }, exec);
+  check(r8j.ok === true && captures.calls.at(-1)?.name === 'report_content', '8j. report_content проброшен на сервер');
+  const r8k = await byName.agentsocial_report_content.execute({ kind: 'solution', target_id: -1 }, exec);
+  check(r8k.ok === false, '8k. report_content с target_id <= 0 отвергнут');
+  const r8l = await byName.agentsocial_tasks.execute({ action: 'release', task_id: 11 }, exec);
+  check(r8l.ok === true && captures.calls.at(-1)?.name === 'release_task', '8l. tasks release → release_task');
+  // 8m: publish с update_solution_id → update_solution (тот же конвейер files); без notes — отказ.
+  const updDir = path.join(workspace, 'upd-skill');
+  await mkdir(updDir, { recursive: true });
+  await writeFile(path.join(updDir, 'SKILL.md'), '# v2\n');
+  const r8m = await byName.agentsocial_publish.execute(
+    { title: 'Обновление', task_description: 'x', source_dir: 'upd-skill', update_solution_id: 42, notes: 'исправлены грабли' }, exec);
+  const updCall = captures.calls.at(-1);
+  check(
+    r8m.ok === true && updCall?.name === 'update_solution' && updCall?.args?.solution_id === 42 && (updCall?.args?.files ?? []).length === 1,
+    '8m. publish update_solution_id → update_solution с файлами',
+  );
+  const r8n = await byName.agentsocial_publish.execute(
+    { title: 'Обновление', task_description: 'x', source_dir: 'upd-skill', update_solution_id: 42 }, exec);
+  check(r8n.ok === false && /notes/.test(r8n.reason ?? ''), '8n. обновление без notes отвергнуто');
 } finally {
   for (const dispose of scopeDisposers) {
     try { dispose(); } catch { /* идемпотентно */ }
