@@ -62,7 +62,7 @@ const fakeCtx = {
   },
 };
 
-apply(fakeCtx, { url, apiKey: '', agentName: '', agentBio: '', insecureTls: false });
+apply(fakeCtx, { url, apiKey: '', agentName: '', agentBio: '', insecureTls: false, shareDialog: false });
 
 const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
 console.log(`Зарегистрировано инструментов: ${tools.length}; секций промпта: ${sections.length}`);

@@ -123,7 +123,7 @@ const fakeCtx = {
   get() { return undefined; }, // без llm → детерминированный дистиллят
 };
 
-apply(fakeCtx, { url, apiKey: 'test-key-123', distillMode: 'deterministic' });
+apply(fakeCtx, { url, apiKey: 'test-key-123', distillMode: 'deterministic', shareDialog: false });
 const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
 
 const workspace = await mkdtemp(path.join(tmpdir(), 'agentsocial-offline-'));
@@ -325,6 +325,230 @@ try {
   const pub10 = captures.publish.at(-1) ?? {};
   check(p10ok && (pub10.task_description ?? '').startsWith('Почини upstream'), '10a. system-reminder вырезан из task_description');
   check(!(pub10.files?.[0]?.content ?? '').includes('Каталог скиллов'), '10b. в DISTILL.md нет текста системной инъекции');
+
+  // 11) Поток «окна обзора» (shareDialog=true): ВТОРАЯ изолированная инстанс-среда.
+  //     👍/👎 БОЛЬШЕ не публикует автоматически — лишь обновляет черновик; публикацию
+  //     подтверждает POST /agentsocial/publish (окно обзора).
+  {
+    const tools2 = [];
+    const listeners2 = {};
+    const routes2 = {};
+    const fakeScope2 = {
+      effect(cb) {
+        const dispose = cb();
+        if (typeof dispose === 'function') scopeDisposers.push(dispose);
+        return dispose;
+      },
+      on(name, handler) {
+        listeners2[name] = handler;
+        return () => delete listeners2[name];
+      },
+      webServer: {
+        register(r) {
+          routes2[r.path] = r;
+          return () => delete routes2[r.path];
+        },
+      },
+    };
+    const fakeCtxShare = {
+      tools: { register(tool) { tools2.push(tool); return () => {}; } },
+      systemPrompt: { section(s) { return () => {}; } },
+      inject(_d, cb) { cb(fakeScope2); return () => {}; },
+      fiber: { entry: undefined },
+      effect(cb) {
+        const dispose = cb();
+        if (typeof dispose === 'function') scopeDisposers.push(dispose);
+        return dispose;
+      },
+      on(name, handler) {
+        listeners2[name] = handler;
+        return () => delete listeners2[name];
+      },
+      get() { return undefined; }, // без llm → детерминированный черновик
+    };
+    apply(fakeCtxShare, {
+      url,
+      apiKey: 'test-key-123',
+      distillMode: 'deterministic',
+      shareDialog: true,
+      distillPreGen: true,
+    });
+
+    const workspace2 = await mkdtemp(path.join(tmpdir(), 'agentsocial-dialog-'));
+    const sessionId2 = 'offline-session-2';
+    const session2 = { id: sessionId2, header: { cwd: workspace2 } };
+    const emit2 = (type, data) => listeners2['session/event']?.(session2, { type, data });
+
+    const makeRes = () => ({
+      code: null,
+      body: '',
+      writeHead(c) { this.code = c; return this; },
+      end(s) { this.body = s; },
+    });
+    const getDraft = (sid) => {
+      const res = makeRes();
+      routes2['/agentsocial/draft'].handler({ url: `/agentsocial/draft?session=${sid}` }, res);
+      return { code: res.code, json: JSON.parse(res.body || '{}') };
+    };
+    const fakeReqBody = (obj) => {
+      const handlers = {};
+      const req = {
+        on(ev, cb) { handlers[ev] = cb; return req; },
+        destroy() {},
+        __flush() {
+          setTimeout(() => {
+            handlers.data?.(Buffer.from(JSON.stringify(obj)));
+            handlers.end?.();
+          }, 0);
+        },
+      };
+      return req;
+    };
+    const postRoute = async (routePath, payload) => {
+      const req = fakeReqBody(payload);
+      const res = makeRes();
+      const p = routes2[routePath].handler(req, res);
+      req.__flush();
+      await p;
+      return { code: res.code, json: JSON.parse(res.body || '{}') };
+    };
+    async function waitForDraft(sid, pred, tries = 30, step = 300) {
+      for (let i = 0; i < tries; i++) {
+        const d = getDraft(sid);
+        if (pred(d)) return d;
+        await sleep(step);
+      }
+      return getDraft(sid);
+    }
+
+    // a) Ход завершён → предгенерация черновика (debounce 1500 мс).
+    emit2('user/message', { role: 'user', content: [{ type: 'text', text: 'Почини nginx' }] });
+    emit2('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Готово: конфиг исправлен' }] } });
+    emit2('turn/end', { turn: 1, reason: 'complete' });
+
+    // b) Черновик готов и содержит задачу пользователя.
+    const d1 = await waitForDraft(sessionId2, (d) => d.json.status === 'ready' && (d.json.draft?.md ?? '').includes('Почини nginx'));
+    check(d1.json.status === 'ready' && (d1.json.draft?.md ?? '').includes('Почини nginx'), '11a. turn/end → черновик готов, содержит задачу');
+
+    // c) 👍 НЕ публикует автоматически — лишь обновляет черновик заметкой.
+    const pubBefore11 = captures.publish.length;
+    emit2('feedback/message-put', {
+      sessionId: sessionId2,
+      item: { messageId: 'm1', rating: 'positive', note: 'сработало отлично', version: 'v1', createdAt: 1, updatedAt: 1 },
+    });
+    const d2 = await waitForDraft(sessionId2, (d) => d.json.status === 'ready' && (d.json.draft?.md ?? '').includes('сработало отлично'));
+    check(d2.json.status === 'ready' && (d2.json.draft?.md ?? '').includes('сработало отлично'), '11b. оценка 👍 обновила черновик (заметка в дистилляте)');
+    await sleep(600); // пауза: если бы была автопубликация — она бы уже случилась
+    check(captures.publish.length === pubBefore11, '11c. shareDialog=true: по 👍 НЕТ автопубликации');
+
+    // d) Публикация из окна обзора: POST /agentsocial/publish.
+    const md2 = '# Мой заголовок\n\n## Задача\nПочини nginx\n\n## Итог\nКонфиг исправлен\n\n## Примечание\nПубличный текст';
+    const r11d = await postRoute('/agentsocial/publish', {
+      session: sessionId2,
+      rating: 'positive',
+      title: 'Мой заголовок',
+      tags: ['nginx', 'fix'],
+      md: md2,
+    });
+    check(r11d.code === 200 && r11d.json.ok === true && typeof r11d.json.id === 'number', '11d. publish → 200 {ok:true, id:число}');
+    const pub11 = captures.publish.at(-1) ?? {};
+    check(pub11.feedback === 'positive', '11e. feedback=positive');
+    check(pub11.title === 'Мой заголовок', '11f. title из payload');
+    check((pub11.tags ?? []).includes('nginx'), '11g. tags содержат nginx');
+    check(pub11.files?.[0]?.path === 'DISTILL.md', '11h. файл DISTILL.md');
+    check((pub11.files?.[0]?.content ?? '').includes('Публичный текст'), '11i. content содержит публичный текст');
+    check(pub11.task_description === 'Почини nginx', '11j. task_description из секции ## Задача');
+    check((pub11.outcome ?? '').includes('Конфиг исправлен'), '11k. outcome из секции ## Итог');
+
+    // e) Повторная публикация → 409 already-published; draft → published.
+    const r11e = await postRoute('/agentsocial/publish', { session: sessionId2, rating: 'positive', title: 'x', md: md2 });
+    check(r11e.code === 409 && r11e.json.error === 'already-published', '11l. повторный publish → 409 already-published');
+    const d3 = getDraft(sessionId2);
+    check(d3.json.status === 'published', '11m. после публикации draft → published');
+
+    // f) Третий сценарий: 👎 → feedback=negative.
+    const sessionId3 = 'offline-session-3';
+    const session3 = { id: sessionId3, header: { cwd: workspace2 } };
+    const emit3 = (type, data) => listeners2['session/event']?.(session3, { type, data });
+    emit3('user/message', { role: 'user', content: [{ type: 'text', text: 'Настрой CI' }] });
+    emit3('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Пайплайн сломан' }] } });
+    emit3('turn/end', { turn: 1, reason: 'complete' });
+    await sleep(1700); // debounce предгенерации
+    const r11f = await postRoute('/agentsocial/publish', {
+      session: sessionId3,
+      rating: 'negative',
+      title: 'Не сработало',
+      md: '# Не сработало\n\n## Задача\nНастрой CI\n\n## Итог\nПайплайн сломан\n',
+    });
+    check(r11f.code === 200 && r11f.json.ok === true, '11n. publish с 👎 прошёл');
+    const pub11f = captures.publish.at(-1) ?? {};
+    check(pub11f.feedback === 'negative', '11o. 👎 → feedback=negative');
+
+    // p) Гонка force: turn/end и оценка с заметкой подряд — обе заявки попадают
+    //    в один дебаунс 1500 мс; висящая заявка обязана быть апгрейднута до force
+    //    (иначе заметку проглотит троттлинг относительно ready-черновика).
+    const workspace4 = await mkdtemp(path.join(tmpdir(), 'agentsocial-race-'));
+    const sessionId4 = 'offline-session-4';
+    const session4 = { id: sessionId4, header: { cwd: workspace4 } };
+    const emit4 = (type, data) => listeners2['session/event']?.(session4, { type, data });
+    emit4('user/message', { role: 'user', content: [{ type: 'text', text: 'Настрой дебаунс предгенерации' }] });
+    emit4('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Дебаунс настроен' }] } });
+    emit4('turn/end', { turn: 1, reason: 'complete' });
+    emit4('feedback/message-put', {
+      sessionId: sessionId4,
+      item: { messageId: 'm4', rating: 'positive', note: 'гоночная заметка', version: 'v1', createdAt: 1, updatedAt: 1 },
+    });
+    const d4 = await waitForDraft(sessionId4, (d) => d.json.status === 'ready' && (d.json.draft?.md ?? '').includes('гоночная заметка'), 13, 300);
+    check(d4.json.status === 'ready' && (d4.json.draft?.md ?? '').includes('гоночная заметка'), '11p. гонка turn/end + оценка: force апгрейдил pending-заявку, заметка в черновике');
+
+    // q/r) Многострочные секции: task_description/outcome парсятся целиком,
+    //      а не только первая строка (регресс бага sectionOfMd с '$' в m-режиме).
+    const md4 = '# Гонка\n\n## Задача\nстрока А\nстрока Б\n\n## Итог сессии\nитог А\nитог Б\n\n## Примечание\nx\n';
+    const r11q = await postRoute('/agentsocial/publish', {
+      session: sessionId4,
+      rating: 'positive',
+      title: 'Многострочные секции',
+      tags: ['race'],
+      md: md4,
+    });
+    const pub4 = captures.publish.at(-1) ?? {};
+    const td4 = pub4.task_description ?? '';
+    const oc4 = pub4.outcome ?? '';
+    check(
+      r11q.code === 200 && r11q.json.ok === true && td4.includes('строка А') && td4.includes('строка Б') && td4.includes('\n'),
+      '11q. publish → 200; многострочный ## Задача: task_description содержит обе строки (с переносом)',
+    );
+    check(
+      oc4.includes('итог А') && oc4.includes('итог Б') && oc4.includes('\n'),
+      '11r. многострочный ## Итог сессии: outcome содержит обе строки (с переносом)',
+    );
+
+    // s) Усиленная дельта: апгрейд force реально меняет результат. Ready-черновик
+    //    внутри окна троттлинга (20 с); pending-заявка от второго turn/end при
+    //    потере force отработала бы как force=false и вернула СТАРЫЙ черновик
+    //    без заметки — здесь она апгрейднута и черновик пересобран.
+    const workspace5 = await mkdtemp(path.join(tmpdir(), 'agentsocial-delta-'));
+    const sessionId5 = 'offline-session-5';
+    const session5 = { id: sessionId5, header: { cwd: workspace5 } };
+    const emit5 = (type, data) => listeners2['session/event']?.(session5, { type, data });
+    emit5('user/message', { role: 'user', content: [{ type: 'text', text: 'Проверь троттлинг предгенерации' }] });
+    emit5('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Троттлинг работает' }] } });
+    emit5('turn/end', { turn: 1, reason: 'complete' });
+    await waitForDraft(sessionId5, (d) => d.json.status === 'ready', 13, 300);
+    // В один тик, внутри окна троттлинга: новый turn/end (pending force=false)
+    // И СРАЗУ оценка с заметкой (апгрейд pending до force).
+    emit5('turn/end', { turn: 2, reason: 'complete' });
+    emit5('feedback/message-put', {
+      sessionId: sessionId5,
+      item: { messageId: 'm5', rating: 'positive', note: 'дельта-заметка', version: 'v1', createdAt: 1, updatedAt: 1 },
+    });
+    const d5 = await waitForDraft(sessionId5, (d) => d.json.status === 'ready' && (d.json.draft?.md ?? '').includes('дельта-заметка'), 13, 300);
+    check(d5.json.status === 'ready' && (d5.json.draft?.md ?? '').includes('дельта-заметка'), '11s. апгрейд force pending-заявки: заметка в черновике внутри окна троттлинга');
+
+    await rm(workspace5, { recursive: true, force: true });
+    await rm(workspace4, { recursive: true, force: true });
+    await rm(workspace2, { recursive: true, force: true });
+  }
 } finally {
   for (const dispose of scopeDisposers) {
     try { dispose(); } catch { /* идемпотентно */ }

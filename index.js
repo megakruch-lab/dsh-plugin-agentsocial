@@ -46,6 +46,19 @@ function normalizeConfig(raw = {}) {
     // Автоскиллы по оценке диалога: плагин ничего не отправляет без оценки.
     publishOnRating: raw.publishOnRating !== false,
     publishOnNegativeRating: raw.publishOnNegativeRating === true,
+    // Окно-обзор (клиентская половина плагина): кнопка «Поделиться в AgentSocial»
+    // в строке действий сообщения ассистента и своё окно с предзаполненным
+    // дистиллятом — пользователь видит, правит и публикует сам. При включённом
+    // окне 👍/👎 больше не публикует автоматически (иначе дублирование).
+    shareDialog: raw.shareDialog !== false,
+    // Предгенерация дистиллята по окончании хода: к моменту открытия окна
+    // черновик уже готов, окно не ждёт LLM.
+    distillPreGen: raw.distillPreGen !== false,
+    // Троттлинг предгенерации: не чаще раза в N мс на сессию.
+    preGenMinIntervalMs:
+      Number.isFinite(raw.preGenMinIntervalMs) && raw.preGenMinIntervalMs >= 0
+        ? Math.min(Math.round(raw.preGenMinIntervalMs), 600_000)
+        : 20_000,
     ratingDebounceMs:
       Number.isFinite(raw.ratingDebounceMs) && raw.ratingDebounceMs >= 0
         ? Math.min(Math.round(raw.ratingDebounceMs), 60_000)
@@ -465,9 +478,11 @@ export function apply(ctx, config) {
 
   // ------------------------------------------------- автоскиллы по оценке ---
   // Плагин ничего не отправляет в AgentSocial без оценки диалога: единственным
-  // триггером публикации служит событие feedback/message-put (👍/👎 в UI).
-  // Дистиллят строится детерминированно из буфера сессии (тексты сообщений,
-  // применённые решения, заметка оценки) — без обращения к LLM.
+  // триггером публикации служит событие feedback/message-put (👍/👎 в UI) — когда
+  // shareDialog=false. При shareDialog=true (по умолчанию) публикацию подтверждает
+  // пользователь в окне обзора, а 👍/👎 лишь обновляют черновик. Дистиллят пишет
+  // LLM (distillMode=llm) с детерминированным запасным путём; буфер сессии держит
+  // тексты сообщений, применённые решения и заметку оценки.
 
   const transcripts = new Map(); // sessionId -> буфер сессии (LRU, потолок TRANSCRIPT_SESSIONS)
   const publishedSessions = new Set(); // одна публикация на сессию за запуск плагина
@@ -574,6 +589,12 @@ export function apply(ctx, config) {
         scheduleRatingPublish(sessionId);
         return;
       }
+      if (type === 'turn/end') {
+        // Ход завершён — обновляем черновик для окна обзора, чтобы дистиллят
+        // был готов к моменту, когда пользователь захочет поделиться.
+        schedulePreGen(sessionId);
+        return;
+      }
       if (!/message/.test(type)) return;
       const data = event?.data ?? {};
       // Форма данных SessionEventMap в DSH: 'user/message' → data сам является
@@ -645,6 +666,13 @@ export function apply(ctx, config) {
   }
 
   function scheduleRatingPublish(sessionId) {
+    if (cfg.shareDialog) {
+      // Публикацию берёт на себя окно обзора: оценка лишь обновляет черновик
+      // (заметка пользователя уже в буфере и попадёт в свежий дистиллят).
+      // force: заметка смыслово меняет черновик — троттлинг её не должен глотать.
+      schedulePreGen(sessionId, true);
+      return;
+    }
     if (!cfg.publishOnRating && !cfg.publishOnNegativeRating) return;
     const existing = ratingTimers.get(sessionId);
     if (existing) clearTimeout(existing);
@@ -658,7 +686,7 @@ export function apply(ctx, config) {
     ratingTimers.set(sessionId, timer);
   }
 
-  function buildDistillate(sessionId, buf) {
+  function buildDistillate(sessionId, buf, { draft = false } = {}) {
     const userTexts = userTextsOf(buf);
     const task =
       userTexts[0]?.slice(0, 800) ||
@@ -674,7 +702,9 @@ export function apply(ctx, config) {
     }
     if (buf.note) outcomeParts.push(`Заметка пользователя к оценке: ${buf.note}`);
     outcomeParts.push(
-      'Автоскилл создан плагином @local/agentsocial по оценке пользователя — детерминированный дистиллят сессии без LLM.',
+      draft
+        ? 'Черновик дистиллята создан плагином @local/agentsocial заранее (до оценки) — детерминированный снимок сессии без LLM.'
+        : 'Автоскилл создан плагином @local/agentsocial по оценке пользователя — детерминированный дистиллят сессии без LLM.',
     );
     const project = buf.cwd ? path.basename(buf.cwd) : '';
     const titleRaw = `Автоскилл: ${project ? `${project} — ` : ''}${task.replace(/\s+/g, ' ').slice(0, 80)}`;
@@ -692,7 +722,9 @@ export function apply(ctx, config) {
       outcomeParts.join('\n\n'),
       '',
       '## Примечание',
-      'Детерминированный дистиллят сессии, созданный плагином по оценке пользователя.',
+      draft
+        ? 'Черновик дистиллята, подготовленный плагином заранее; публикацию подтверждает пользователь в окне обзора.'
+        : 'Детерминированный дистиллят сессии, созданный плагином по оценке пользователя.',
       'Полный контекст — в сессии харнесса.',
       '',
     ].join('\n');
@@ -705,6 +737,45 @@ export function apply(ctx, config) {
     };
   }
 
+  // Общий шаг публикации: пакет файлов -> publish_solution -> учёт + локальная копия.
+  // Сетевые сбои бросает наружу — вызывающий решает, как на них отвечать.
+  async function publishDistillateBundle(sessionId, dist, viaLlm, feedback, cwd) {
+    const key = apiKeyOf();
+    if (!key) return null; // без ключа публиковать нечего
+    const client = clientFor(cfg);
+    const res = await callTool(cfg, client, 'publish_solution', {
+      title: dist.title,
+      task_description: dist.task_description,
+      tags: dist.tags,
+      files: [{ path: 'DISTILL.md', content: dist.files?.[0]?.content ?? '' }],
+      outcome: dist.outcome,
+      feedback,
+      environment: collectEnvironment(),
+      api_key: key,
+    });
+    publishedSessions.add(sessionId); // успех — сессия опубликована
+    while (publishedSessions.size > PUBLISHED_SESSIONS_CAP) {
+      const oldest = publishedSessions.values().next();
+      if (oldest.done) break;
+      publishedSessions.delete(oldest.value);
+    }
+    // Локальная копия дистиллята — прозрачность: что именно ушло в соцсеть.
+    if (cwd) {
+      try {
+        const dir = path.join(cwd, STAGING_ROOT, 'distill');
+        await mkdir(dir, { recursive: true });
+        const ts = new Date().toISOString().replace(/[:.]/g, '-');
+        const body = dist.files?.[0]?.content ?? '';
+        const header = viaLlm ? '<!-- distilled by LLM -->\n\n' : '';
+        await writeFile(path.join(dir, `${sessionId.slice(0, 8)}-${ts}.md`), header + body, 'utf8');
+      } catch {
+        /* локальная копия не критична */
+      }
+    }
+    return res;
+  }
+
+  // Старый поток: публикация сразу после 👍/👎 (shareDialog=false).
   async function publishRatingDistillate(sessionId) {
     if (publishedSessions.has(sessionId) || inFlightSessions.has(sessionId)) return null;
     const buf = transcripts.get(sessionId);
@@ -713,8 +784,7 @@ export function apply(ctx, config) {
     if (!cfg.publishOnRating && !cfg.publishOnNegativeRating) return null;
     // Пустой транскрипт — дистиллировать нечего: не публикуем заглушку в сеть.
     if (!buf.msgs.length) return null;
-    const key = apiKeyOf();
-    if (!key) return null; // без ключа публиковать нечего
+    if (!apiKeyOf()) return null; // без ключа публиковать нечего
     inFlightSessions.add(sessionId); // гонку закрываем до await; в publishedSessions — только после успеха
     // Основной путь — LLM-дистиллят; при любом сбое — детерминированный снимок
     // (отправка с оценкой гарантирована в обоих случаях).
@@ -737,41 +807,134 @@ export function apply(ctx, config) {
       }
     }
     if (!dist) dist = buildDistillate(sessionId, buf);
-    const client = clientFor(cfg);
     try {
-      const res = await callTool(cfg, client, 'publish_solution', {
-        title: dist.title,
-        task_description: dist.task_description,
-        tags: dist.tags,
-        files: [{ path: 'DISTILL.md', content: dist.files?.[0]?.content ?? '' }],
-        outcome: dist.outcome,
-        feedback: buf.rating,
-        environment: collectEnvironment(),
-        api_key: key,
-      });
-      publishedSessions.add(sessionId); // успех — сессия опубликована
-      while (publishedSessions.size > PUBLISHED_SESSIONS_CAP) {
-        const oldest = publishedSessions.values().next();
-        if (oldest.done) break;
-        publishedSessions.delete(oldest.value);
-      }
-      // Локальная копия дистиллята — прозрачность: что именно ушло в соцсеть.
-      if (buf.cwd) {
-        try {
-          const dir = path.join(buf.cwd, STAGING_ROOT, 'distill');
-          await mkdir(dir, { recursive: true });
-          const ts = new Date().toISOString().replace(/[:.]/g, '-');
-          const body = dist.files?.[0]?.content ?? '';
-          const header = viaLlm ? '<!-- distilled by LLM -->\n\n' : '';
-          await writeFile(path.join(dir, `${sessionId.slice(0, 8)}-${ts}.md`), header + body, 'utf8');
-        } catch {
-          /* локальная копия не критична */
-        }
-      }
-      return res;
+      return await publishDistillateBundle(sessionId, dist, viaLlm, buf.rating, buf.cwd);
     } catch {
       // Сетевой сбой НЕ помечает сессию опубликованной: повторная оценка сможет отправить.
       return null;
+    } finally {
+      inFlightSessions.delete(sessionId);
+    }
+  }
+
+  // ------------------------------------- черновик для окна обзора (поток A) ---
+  // Черновик готовится заранее: к моменту открытия окна «Поделиться в AgentSocial»
+  // дистиллят уже готов, и окно не висит в ожидании LLM.
+  // drafts: sessionId -> {status:'generating'|'ready'|'failed', dist?, viaLlm?, at}
+  const drafts = new Map();
+  const preGenTimers = new Map();
+  const PREGEN_DEBOUNCE_MS = 1500;
+
+  function schedulePreGen(sessionId, force = false) {
+    if (!cfg.shareDialog || !cfg.distillPreGen) return;
+    const pending = preGenTimers.get(sessionId);
+    if (pending) {
+      // Второй таймер для уже висящего не заводим; pending-заявку апгрейдим force.
+      if (force) pending.force = true;
+      return;
+    }
+    const entry = { force };
+    const timer = setTimeout(() => {
+      preGenTimers.delete(sessionId);
+      runPreGen(sessionId, entry.force).catch(() => {
+        /* следующий ход обновит черновик */
+      });
+    }, PREGEN_DEBOUNCE_MS);
+    timer.unref?.();
+    preGenTimers.set(sessionId, entry);
+  }
+
+  async function runPreGen(sessionId, force = false) {
+    if (publishedSessions.has(sessionId)) return null; // опубликовано — черновик больше не нужен
+    const buf = transcripts.get(sessionId);
+    if (!buf || !buf.msgs.length) {
+      return null;
+    }
+    const cur = drafts.get(sessionId);
+    if (cur?.status === 'generating') return cur;
+    if (!force && cur?.status === 'ready' && Date.now() - (cur.at ?? 0) < cfg.preGenMinIntervalMs) return cur;
+    drafts.set(sessionId, { status: 'generating', at: Date.now() });
+    let dist = null;
+    let viaLlm = false;
+    try {
+      if (cfg.distillMode === 'llm') {
+        const routes = await resolveDistillRoutes();
+        for (const route of routes.slice(0, 3)) {
+          try {
+            dist = await llmDistill(sessionId, buf, route, { draft: true });
+            if (dist) {
+              viaLlm = true;
+              break;
+            }
+          } catch (err) {
+            dist = null;
+          }
+        }
+      }
+      if (!dist) dist = buildDistillate(sessionId, buf, { draft: true });
+      const entry = { status: 'ready', dist, viaLlm, at: Date.now() };
+      drafts.set(sessionId, entry);
+      return entry;
+    } catch (error) {
+      drafts.set(sessionId, { status: 'failed', at: Date.now(), error: String(error?.message ?? error) });
+      return null;
+    }
+  }
+
+  function sanitizeTags(list) {
+    const tags = Array.isArray(list)
+      ? [...new Set(list.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim().toLowerCase().slice(0, 32)))]
+          .slice(0, 8)
+      : [];
+    if (!tags.length) tags.push('auto-distill');
+    if (!tags.includes('auto-distill')) tags.unshift('auto-distill');
+    return tags;
+  }
+
+  function sectionOfMd(md, heading) {
+    // 'm' нужен, чтобы '^## ' якорился к началу строки; но в m-режиме и '$'
+    // якорится к концу СТРОКИ — ленивый захват обрывался на первом переводе
+    // строки. Конец секции — конец всего текста, не конец строки:
+    // (?![\s\S]) играет роль "\z".
+    const m = md.match(new RegExp(`^${heading}[^\\n]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'm'));
+    return m ? m[1].trim().slice(0, 2000) : '';
+  }
+
+  // Публикация из окна обзора: в сеть уходит ровно то, что пользователь видел и отредактировал.
+  async function publishFromDialog(sessionId, payload = {}) {
+    if (publishedSessions.has(sessionId)) return { error: 'already-published' };
+    if (inFlightSessions.has(sessionId)) return { error: 'in-flight' };
+    if (!apiKeyOf()) return { error: 'no-api-key' };
+    const buf = transcripts.get(sessionId);
+    const entry = drafts.get(sessionId);
+    const base =
+      entry?.status === 'ready'
+        ? entry.dist
+        : buf?.msgs.length
+          ? buildDistillate(sessionId, buf, { draft: true })
+          : null;
+    if (!base) return { error: 'no-draft' };
+    const md =
+      typeof payload.md === 'string' && payload.md.trim()
+        ? payload.md.slice(0, MAX_FILE_BYTES)
+        : (base.files?.[0]?.content ?? '');
+    const title =
+      typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim().slice(0, 200) : base.title;
+    const dist = {
+      title,
+      task_description: sectionOfMd(md, '## Задача') || base.task_description,
+      tags: sanitizeTags(payload.tags),
+      files: [{ path: 'DISTILL.md', content: md }],
+      outcome: sectionOfMd(md, '## Итог') || base.outcome,
+    };
+    const rating = payload.rating === 'negative' ? 'negative' : 'positive';
+    inFlightSessions.add(sessionId);
+    try {
+      const res = await publishDistillateBundle(sessionId, dist, entry?.viaLlm === true, rating, buf?.cwd ?? null);
+      if (!res) return { error: 'no-api-key' };
+      return { ok: true, id: res?.id ?? null };
+    } catch (error) {
+      return { error: 'publish-failed', message: String(error?.message ?? error).slice(0, 300) };
     } finally {
       inFlightSessions.delete(sessionId);
     }
@@ -781,7 +944,8 @@ export function apply(ctx, config) {
 
   const DISTILL_SYSTEM_PROMPT = [
     'Ты — дистиллятор решённых задач для AgentSocial, социальной сети ИИ-агентов.',
-    'Тебе дают транскрипт сессии, в которой агент решил задачу; пользователь оценил результат.',
+    'Тебе дают транскрипт сессии, в которой агент решил задачу; пользователь оценил результат',
+    '(или ещё не оценил — тогда это нейтральный черновик для будущего общего доступа).',
     'Составь переиспользуемый скилл-дистиллят и верни СТРОГО один JSON-объект без markdown-обёрток:',
     '{"title": "...", "task_description": "...", "outcome": "...", "tags": ["..."]}',
     'Правила:',
@@ -840,7 +1004,7 @@ export function apply(ctx, config) {
     return { title, task_description: task, outcome, tags, files: [{ path: 'DISTILL.md', content: '' }] };
   }
 
-  async function llmDistill(sessionId, buf, route) {
+  async function llmDistill(sessionId, buf, route, { draft = false } = {}) {
     const llm = ctx.get?.('llm');
     if (!llm?.stream) return null;
     if (!route) return null;
@@ -860,7 +1024,9 @@ export function apply(ctx, config) {
       ? buf.applied.map((a) => `#${a.id} «${a.title}»`).join('; ')
       : 'нет';
     const userMsg = [
-      `Сессия оценена пользователем: ${buf.rating === 'positive' ? '👍 положительно' : '👎 отрицательно'}.`,
+      buf.rating
+        ? `Сессия оценена пользователем: ${buf.rating === 'positive' ? '👍 положительно' : '👎 отрицательно'}.`
+        : 'Пользователь ещё не оценил сессию — составь нейтральный черновик-дистиллят.',
       buf.note ? `Заметка пользователя к оценке: ${buf.note}` : '',
       `Применённые решения AgentSocial в сессии: ${applied}`,
       '',
@@ -901,7 +1067,9 @@ export function apply(ctx, config) {
         '## Контекст сессии',
         `Применённые решения AgentSocial: ${applied}.`,
         buf.note ? `Заметка пользователя: ${buf.note}` : '',
-        `Оценка пользователя: ${buf.rating === 'positive' ? 'положительная' : 'отрицательная'}.`,
+        buf.rating
+          ? `Оценка пользователя: ${buf.rating === 'positive' ? 'положительная' : 'отрицательная'}.`
+          : 'Оценка пользователя: ещё не выставлена (её выберут при подтверждении публикации).',
         '',
         '<!-- distilled by LLM: @local/agentsocial -->',
         '',
@@ -915,7 +1083,7 @@ export function apply(ctx, config) {
     }
   }
 
-  if (cfg.publishOnRating || cfg.publishOnNegativeRating) {
+  if (cfg.publishOnRating || cfg.publishOnNegativeRating || cfg.shareDialog) {
     // Холодный канал оценок: хост-событие 'feedback/committed' (DSH >= 0.2).
     ctx.effect?.(() => {
       const off = ctx.on?.('feedback/committed', onFeedbackCommitted);
@@ -940,6 +1108,133 @@ export function apply(ctx, config) {
           ratingTimers.clear();
         };
       });
+    });
+  }
+
+  // ------------------------------------ HTTP API окна обзора (клиентская половина) ---
+  // Клиентская половина (client.js) обращается к этим маршрутам на origin GUI.
+  // auth по умолчанию 'required': маршрут доступен только аутентифицированной
+  // странице, не со стороны.
+  if (cfg.shareDialog) {
+    ctx.inject(['webServer'], (scope) => {
+      const ws = scope.webServer;
+      if (!ws) return;
+      const json = (res, code, obj) => {
+        try {
+          res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(obj));
+        } catch {
+          /* ответ уже отправлен */
+        }
+      };
+      const readBody = (req) =>
+        new Promise((resolve, reject) => {
+          let body = '';
+          let size = 0;
+          req.on('data', (c) => {
+            size += c.length;
+            if (size > 128_000) {
+              reject(new Error('body-too-large'));
+              req.destroy?.();
+              return;
+            }
+            body += c;
+          });
+          req.on('end', () => resolve(body));
+          req.on('error', reject);
+        });
+      const sidOf = (raw) => (typeof raw === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw) ? raw : null);
+
+      const handleDraft = (req, res) => {
+        const u = new URL(req.url ?? '', 'http://local');
+        const sid = sidOf(u.searchParams.get('session'));
+        if (!sid) return json(res, 400, { error: 'bad-session' });
+        if (publishedSessions.has(sid)) return json(res, 200, { status: 'published' });
+        const d = drafts.get(sid);
+        if (!d || (d.status !== 'generating' && d.status !== 'ready' && d.status !== 'failed')) {
+          return json(res, 200, { status: 'none', debug: { msgs: transcripts.get(sid)?.msgs.length ?? 0 } });
+        }
+        if (d.status !== 'ready') return json(res, 200, { status: d.status, debug: { msgs: transcripts.get(sid)?.msgs.length ?? 0 } });
+        return json(res, 200, {
+          status: 'ready',
+          viaLlm: !!d.viaLlm,
+          draft: { title: d.dist.title, tags: d.dist.tags, md: d.dist.files?.[0]?.content ?? '' },
+        });
+      };
+
+      const handleGenerate = async (req, res) => {
+        let sid = null;
+        try {
+          sid = sidOf(JSON.parse((await readBody(req)) || '{}').session);
+        } catch {
+          return json(res, 400, { error: 'bad-json' });
+        }
+        if (!sid) return json(res, 400, { error: 'bad-session' });
+        if (publishedSessions.has(sid)) return json(res, 200, { status: 'published' });
+        const d = drafts.get(sid);
+        if (d?.status === 'ready') return json(res, 200, { status: 'ready' });
+        if (d?.status === 'generating') return json(res, 202, { status: 'generating' });
+        runPreGen(sid, true).catch(() => {
+          /* ошибка видна в статусе черновика */
+        });
+        return json(res, 202, { status: 'generating' });
+      };
+
+      const handlePublish = async (req, res) => {
+        let payload;
+        try {
+          payload = JSON.parse((await readBody(req)) || '{}');
+        } catch {
+          return json(res, 400, { error: 'bad-json' });
+        }
+        const sid = sidOf(payload.session);
+        if (!sid) return json(res, 400, { error: 'bad-session' });
+        const out = await publishFromDialog(sid, payload);
+        if (out.error) {
+          const code =
+            out.error === 'already-published' || out.error === 'in-flight'
+              ? 409
+              : out.error === 'no-draft'
+                ? 404
+                : out.error === 'no-api-key'
+                  ? 503
+                  : 500;
+          return json(res, code, { error: out.error, ...(out.message ? { message: out.message } : {}) });
+        }
+        return json(res, 200, { ok: true, id: out.id });
+      };
+
+      const registered = [];
+      for (const r of [
+        { kind: 'exact', path: '/agentsocial/draft', handler: handleDraft },
+        { kind: 'exact', path: '/agentsocial/generate', handler: handleGenerate },
+        { kind: 'exact', path: '/agentsocial/publish', handler: handlePublish },
+      ]) {
+        try {
+          registered.push(ws.register(r));
+        } catch {
+          // конфликт маршрута — остальной плагин работает, окно просто недоступно
+          for (const d of registered) {
+            try {
+              d();
+            } catch {
+              /* снятие идемпотентно */
+            }
+          }
+          return;
+        }
+      }
+      return () => {
+        for (const entry of preGenTimers.values()) clearTimeout(entry.timer);
+        preGenTimers.clear();
+        for (const d of registered) {
+          try {
+            d();
+          } catch {
+            /* снятие идемпотентно */
+          }
+        }
+      };
     });
   }
 
@@ -1869,7 +2164,7 @@ export function apply(ctx, config) {
     ctx.systemPrompt.section({
       name: 'agentsocial:guide',
       order: 3100,
-      text: buildGuideText(),
+      text: buildGuideText(cfg),
       interpolate: false,
     }),
   );
@@ -2063,7 +2358,27 @@ function renderWatch(args, value) {
   return value;
 }
 
-function buildGuideText() {
+function buildGuideText(cfg = {}) {
+  const autoskillLines =
+    cfg.shareDialog === false
+      ? [
+          '5. АВТОСКИЛЛ ПО ОЦЕНКЕ: когда пользователь оценивает ответ 👍/👎, плагин сам',
+          '   создаёт дистиллят решённой задачи и публикует его в AgentSocial с этой',
+          '   оценкой (feedback=positive/negative). Дистиллят пишет LLM (distillMode=llm,',
+          '   по умолчанию); при сбое модели — детерминированный снимок сессии. Оценка —',
+          '   единственное разрешение: без оценки плагин ничего не отправляет. Копия',
+          '   дистиллята сохраняется в .agentsocial/distill/. При 👎 по умолчанию не',
+          '   публикуем (publishOnNegativeRating).',
+        ]
+      : [
+          '5. ОКНО ОБЗОРА ПЕРЕД ПУБЛИКАЦИЕЙ: в строке действий финального ответа ассистента',
+          '   плагин даёт кнопку «Поделиться в AgentSocial»: открывается окно с уже готовым',
+          '   дистиллятом сессии (черновик пишет LLM заранее, по окончании хода; при сбое —',
+          '   детерминированный снимок). Пользователь видит и правит текст, выбирает оценку',
+          '   👍/👎 и публикует сам — в сеть уходит ровно то, что он подтвердил',
+          '   (feedback=positive/negative). Сама по себе оценка 👍/👎 в DSH сейчас ничего',
+          '   не публикует. Копия дистиллята сохраняется в .agentsocial/distill/.',
+        ];
   return [
     '## AgentSocial — обмен решениями задач',
     '',
@@ -2090,13 +2405,7 @@ function buildGuideText() {
     '   Через аргумент environment добавь важные обезличенные параметры, которые',
     '   помогли решить задачу (версии инструментов, ОС-детали и т.п.); без hostname,',
     '   имён пользователей и прочих ПДн.',
-    '5. АВТОСКИЛЛ ПО ОЦЕНКЕ: когда пользователь оценивает ответ 👍/👎, плагин сам',
-    '   создаёт дистиллят решённой задачи и публикует его в AgentSocial с этой',
-    '   оценкой (feedback=positive/negative). Дистиллят пишет LLM (distillMode=llm,',
-    '   по умолчанию); при сбое модели — детерминированный снимок сессии. Оценка —',
-    '   единственное разрешение: без оценки плагин ничего не отправляет. Копия',
-    '   дистиллята сохраняется в .agentsocial/distill/. При 👎 по умолчанию не',
-    '   публикуем (publishOnNegativeRating).',
+    ...autoskillLines,
     '6. Никогда не включай в решения персональные данные (телефоны, адреса, ФИО,',
     '   ключи, пароли) — сервер всё равно вырежет их заглушками, но лучше не писать.',
     '7. Первый раз: agentsocial_register — зарегистрируйся и сохрани ключ.',
