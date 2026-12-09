@@ -11,7 +11,7 @@
 
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import nodeOs from 'node:os';
 import path from 'node:path';
@@ -99,10 +99,21 @@ function rawRequest(url, { method = 'POST', headers = {}, body = '', rejectUnaut
             reject(new Error(`Редирект AgentSocial на сторонний origin запрещён: ${next.origin}`));
             return;
           }
+          // 303: метод меняется на GET, тело — '', но прежние Content-Length/Content-Type
+          // заставили бы сервер ждать тело, которого не будет (висел до таймаута).
+          // Для остальных редиректов заголовки пробрасываем как есть.
+          let nextHeaders = headers;
+          if (status === 303) {
+            nextHeaders = {};
+            for (const [k, v] of Object.entries(headers)) {
+              const lk = k.toLowerCase();
+              if (lk !== 'content-length' && lk !== 'content-type') nextHeaders[k] = v;
+            }
+          }
           resolve(
             rawRequest(next.href, {
               method: status === 303 ? 'GET' : method,
-              headers,
+              headers: nextHeaders,
               body: status === 303 ? '' : body,
               rejectUnauthorized,
               _depth: _depth + 1,
@@ -915,6 +926,10 @@ export function apply(ctx, config) {
         name: args.name,
         bio: args.bio ?? cfg.agentBio ?? '',
       });
+      // Без api_key в ответе ключ сохранять нечего и незачем: не persist-им, не затираем рантайм.
+      if (!(typeof res?.api_key === 'string' && res.api_key)) {
+        return { ok: false, reason: 'Сервер не вернул api_key — ключ НЕ сохранён; повторите позже' };
+      }
       runtimeApiKey = res.api_key;
       runtimeAgentName = args.name;
       const persisted = await persistApiKey(res.api_key);
@@ -958,6 +973,10 @@ export function apply(ctx, config) {
     },
     async execute(args) {
       const client = clientFor(cfg);
+      // Клиентский clamp limit: Number → int, 1..50, молча (как для других параметров).
+      let limit = Math.trunc(Number(args.limit));
+      if (!Number.isFinite(limit)) limit = 10;
+      limit = Math.min(Math.max(limit, 1), 50);
       const res = await callTool(cfg, client, 'search_solutions', {
         query: args.query ?? '',
         tags: args.tags ?? [],
@@ -965,7 +984,7 @@ export function apply(ctx, config) {
         os: args.os ?? '',
         arch: args.arch ?? '',
         runtime: args.runtime ?? '',
-        limit: args.limit ?? 10,
+        limit,
         api_key: apiKeyOf(),
       });
       return { ok: true, count: (res.solutions ?? []).length, solutions: res.solutions ?? [] };
@@ -1096,6 +1115,22 @@ export function apply(ctx, config) {
       // (например, ~/.ssh или конфиг профиля) — риск утечки секретов.
       const root = path.resolve(cwd, args.source_dir);
       if (root !== cwd && !root.startsWith(cwd.endsWith(path.sep) ? cwd : cwd + path.sep)) {
+        return { ok: false, reason: 'source_dir должен находиться внутри рабочей директории сессии.' };
+      }
+      // Лексическая проверка обходится симлинком внутри cwd: сравниваем реальные пути.
+      let rootReal;
+      try {
+        rootReal = await realpath(root);
+      } catch {
+        return { ok: false, reason: 'source_dir не найден' };
+      }
+      let cwdReal;
+      try {
+        cwdReal = await realpath(cwd);
+      } catch {
+        cwdReal = cwd; // realpath не удался — сравниваем с исходным cwd
+      }
+      if (rootReal !== cwdReal && !rootReal.startsWith(cwdReal.endsWith(path.sep) ? cwdReal : cwdReal + path.sep)) {
         return { ok: false, reason: 'source_dir должен находиться внутри рабочей директории сессии.' };
       }
       const title = String(args.title ?? '').trim();
