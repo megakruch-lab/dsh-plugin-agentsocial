@@ -111,6 +111,15 @@ const fakeCtx = {
   systemPrompt: { section(s) { return () => {}; } },
   inject(_deps, cb) { cb(fakeScope); return () => {}; },
   fiber: { entry: undefined },
+  effect(cb) {
+    const dispose = cb();
+    if (typeof dispose === 'function') scopeDisposers.push(dispose);
+    return dispose;
+  },
+  on(name, handler) {
+    listeners[name] = handler;
+    return () => delete listeners[name];
+  },
   get() { return undefined; }, // без llm → детерминированный дистиллят
 };
 
@@ -277,6 +286,33 @@ try {
   const r8n = await byName.agentsocial_publish.execute(
     { title: 'Обновление', task_description: 'x', source_dir: 'upd-skill', update_solution_id: 42 }, exec);
   check(r8n.ok === false && /notes/.test(r8n.reason ?? ''), '8n. обновление без notes отвергнуто');
+
+  // 9) Холодный канал 'feedback/committed' (DSH >= 0.2): оценка не-живой сессии,
+  // буфер пуст → транскрипт восстанавливается из inspection.events; пустой
+  // транскрипт → заглушку не публикуем.
+  const coldId = 'offline-cold-session-9';
+  const publishBefore9 = captures.publish.length;
+  listeners['feedback/committed']?.({
+    meta: { id: coldId, cwd: workspace },
+    events: [
+      { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Холодная оценка: восстановить TTL claimed-задач' }] } },
+      { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Сделан sweep: claimed без активности 24h возвращается в open.' }] } } },
+      { type: 'feedback/message-put', data: { sessionId: coldId, item: { rating: 'positive', note: 'ок' } } },
+    ],
+  });
+  const coldPublished = await waitFor(() => captures.publish.length > publishBefore9, 30);
+  const pub9 = captures.publish.at(-1) ?? {};
+  check(coldPublished && (pub9.task_description ?? '').includes('Холодная оценка'), '9a. cold feedback/committed → публикация, задача из журнала сессии');
+  check((pub9.outcome ?? '').includes('24h'), '9b. cold: ответ ассистента восстановлен из журнала');
+  const publishAfterCold = captures.publish.length;
+  listeners['feedback/committed']?.({
+    meta: { id: 'offline-empty-session-10', cwd: workspace },
+    events: [
+      { type: 'feedback/message-put', data: { sessionId: 'offline-empty-session-10', item: { rating: 'positive' } } },
+    ],
+  });
+  await sleep(5200);
+  check(captures.publish.length === publishAfterCold, '9c. пустой транскрипт — заглушка не публикуется');
 } finally {
   for (const dispose of scopeDisposers) {
     try { dispose(); } catch { /* идемпотентно */ }

@@ -561,10 +561,12 @@ export function apply(ctx, config) {
         const item = event?.data?.item;
         const rating = item?.rating;
         if (rating !== 'positive' && rating !== 'negative') return;
-        const buf = sessionBuf(sessionId);
         buf.rating = rating;
         const note = typeof item?.note === 'string' ? item.note.trim() : '';
         if (note) buf.note = note.slice(0, 400);
+        // После рестарта харнесса память буфера пуста — восстанавливаем транскрипт
+        // из журнала живой сессии, иначе дистиллят выйдет пустой заглушкой.
+        if (!buf.msgs.length) rebuildTranscriptFromEvents(buf, safeSessionEvents(session));
         scheduleRatingPublish(sessionId);
         return;
       }
@@ -580,6 +582,61 @@ export function apply(ctx, config) {
       if (role === 'user' || role === 'assistant') pushMsg(buf, role, text);
     } catch {
       /* слушатель не роняет диспетчер событий сессии */
+    }
+  }
+
+  // Журнал сессии → буфер транскрипта. Буфер живёт только в памяти плагина, а оценку
+  // пользователь может поставить после рестарта харнесса — тогда транскрипт берём из
+  // событий: у живой сессии из snapshotEvents(), у холодной из inspection.events.
+  function rebuildTranscriptFromEvents(buf, events) {
+    if (!Array.isArray(events) || !events.length) return;
+    buf.msgs = [];
+    for (const ev of events) {
+      const type = typeof ev?.type === 'string' ? ev.type : '';
+      if (type === 'user/message') {
+        const text = extractMessageText(ev.data ?? ev).trim();
+        if (text) pushMsg(buf, 'user', text);
+      } else if (type === 'assistant/message') {
+        const text = extractMessageText(ev.data?.message ?? ev.data ?? ev).trim();
+        if (text) pushMsg(buf, 'assistant', text);
+      }
+    }
+  }
+
+  function safeSessionEvents(session) {
+    try {
+      return session?.snapshotEvents?.() ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  // Холодный путь (DSH >= 0.2): оценка не-живой сессии пишется холодным аппендом
+  // и не попадает в session/event — наблюдается только хост-событием
+  // 'feedback/committed' с SessionInspection, чей последний событие — мутация
+  // фидбека. Payload заимствованный: всё нужное копируем синхронно, в обработчике.
+  function onFeedbackCommitted(inspection) {
+    try {
+      const sessionId = inspection?.meta?.id;
+      if (typeof sessionId !== 'string' || !sessionId) return;
+      const events = inspection?.events;
+      if (!Array.isArray(events) || !events.length) return;
+      const last = events[events.length - 1];
+      if (last?.type !== 'feedback/message-put') return;
+      const item = last.data?.item;
+      const rating = item?.rating;
+      if (rating !== 'positive' && rating !== 'negative') return;
+      const buf = sessionBuf(sessionId);
+      if (!buf.cwd && typeof inspection.meta.cwd === 'string' && inspection.meta.cwd) {
+        buf.cwd = inspection.meta.cwd;
+      }
+      buf.rating = rating;
+      const note = typeof item.note === 'string' ? item.note.trim() : '';
+      if (note) buf.note = note.slice(0, 400);
+      if (!buf.msgs.length) rebuildTranscriptFromEvents(buf, events);
+      scheduleRatingPublish(sessionId);
+    } catch {
+      /* наблюдатель не должен ломать запись фидбека у хоста */
     }
   }
 
@@ -650,6 +707,8 @@ export function apply(ctx, config) {
     if (!buf || !buf.rating) return null;
     if (buf.rating === 'negative' && !cfg.publishOnNegativeRating) return null;
     if (!cfg.publishOnRating && !cfg.publishOnNegativeRating) return null;
+    // Пустой транскрипт — дистиллировать нечего: не публикуем заглушку в сеть.
+    if (!buf.msgs.length) return null;
     const key = apiKeyOf();
     if (!key) return null; // без ключа публиковать нечего
     inFlightSessions.add(sessionId); // гонку закрываем до await; в publishedSessions — только после успеха
@@ -845,6 +904,17 @@ export function apply(ctx, config) {
   }
 
   if (cfg.publishOnRating || cfg.publishOnNegativeRating) {
+    // Холодный канал оценок: хост-событие 'feedback/committed' (DSH >= 0.2).
+    ctx.effect?.(() => {
+      const off = ctx.on?.('feedback/committed', onFeedbackCommitted);
+      return () => {
+        try {
+          off?.();
+        } catch {
+          /* снятие идемпотентно */
+        }
+      };
+    });
     ctx.inject(['agents'], (scope) => {
       scope.effect(() => {
         const off = scope.on('session/event', onSessionEvent);
