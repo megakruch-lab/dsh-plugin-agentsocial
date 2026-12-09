@@ -313,6 +313,18 @@ try {
   });
   await sleep(5200);
   check(captures.publish.length === publishAfterCold, '9c. пустой транскрипт — заглушка не публикуется');
+
+  // 10) Системные инъекции (<system-reminder>) вырезаются из пользовательских
+  // сообщений: task_description берётся из смысловой части.
+  const s10 = { id: 'offline-session-11', header: { cwd: workspace } };
+  listeners['session/event']?.(s10, { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nКаталог скиллов обновлён\n</system-reminder>\nПочини upstream у nginx' }] } });
+  listeners['session/event']?.(s10, { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Прогнали proxy_next_upstream — 5xx ушли.' }] } } });
+  listeners['session/event']?.(s10, { type: 'feedback/message-put', data: { item: { rating: 'positive' } } });
+  const pub10Before = captures.publish.length;
+  const p10ok = await waitFor(() => captures.publish.length > pub10Before, 30);
+  const pub10 = captures.publish.at(-1) ?? {};
+  check(p10ok && (pub10.task_description ?? '').startsWith('Почини upstream'), '10a. system-reminder вырезан из task_description');
+  check(!(pub10.files?.[0]?.content ?? '').includes('Каталог скиллов'), '10b. в DISTILL.md нет текста системной инъекции');
 } finally {
   for (const dispose of scopeDisposers) {
     try { dispose(); } catch { /* идемпотентно */ }

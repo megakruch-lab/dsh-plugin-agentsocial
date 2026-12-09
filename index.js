@@ -521,6 +521,10 @@ export function apply(ctx, config) {
 
   function pushMsg(buf, role, text) {
     if (!text) return;
+    // Системные инъекции харнесса (<system-reminder>) не задача пользователя —
+    // вырезаем, иначе детерминированный task_description стартует с мусора.
+    if (role === 'user') text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+    if (!text) return;
     // Одно сообщение длиннее потолка обрезаем, чтобы буфер не разрастался.
     buf.msgs.push({ role, text: text.slice(0, TRANSCRIPT_CAP) });
     let total = 0;
@@ -717,11 +721,19 @@ export function apply(ctx, config) {
     let dist = null;
     let viaLlm = false;
     if (cfg.distillMode === 'llm') {
-      try {
-        dist = await llmDistill(sessionId, buf);
-        viaLlm = Boolean(dist);
-      } catch {
-        dist = null;
+      // Перебор маршрутов: первый провайдер может быть без ключа/сбоем —
+      // пробуем несколько, пока LLM не вернёт валидный JSON.
+      const routes = await resolveDistillRoutes();
+      for (const route of routes.slice(0, 3)) {
+        try {
+          dist = await llmDistill(sessionId, buf, route);
+          if (dist) {
+            viaLlm = true;
+            break;
+          }
+        } catch {
+          dist = null;
+        }
       }
     }
     if (!dist) dist = buildDistillate(sessionId, buf);
@@ -781,22 +793,23 @@ export function apply(ctx, config) {
     '- Не выдумывай шаги, которых не было в транскрипте.',
   ].join('\n');
 
-  async function resolveDistillRoute() {
+  async function resolveDistillRoutes() {
     if (cfg.distillProvider && cfg.distillModel) {
-      return { provider: cfg.distillProvider, model: cfg.distillModel };
+      return [{ provider: cfg.distillProvider, model: cfg.distillModel }];
     }
     const llm = ctx.get?.('llm');
-    if (!llm) return null;
+    if (!llm) return [];
+    const routes = [];
     try {
       const providers = (await llm.listProviders?.()) ?? [];
       for (const p of providers) {
         const models = (await llm.listModels?.(p.id)) ?? [];
-        if (models.length) return { provider: p.id, model: models[0].id };
+        if (models.length) routes.push({ provider: p.id, model: models[0].id });
       }
     } catch {
       /* маршрут не определён — сработает детерминированный путь */
     }
-    return null;
+    return routes;
   }
 
   function parseDistillJson(text) {
@@ -827,10 +840,9 @@ export function apply(ctx, config) {
     return { title, task_description: task, outcome, tags, files: [{ path: 'DISTILL.md', content: '' }] };
   }
 
-  async function llmDistill(sessionId, buf) {
+  async function llmDistill(sessionId, buf, route) {
     const llm = ctx.get?.('llm');
     if (!llm?.stream) return null;
-    const route = await resolveDistillRoute();
     if (!route) return null;
     // Хронологический порядок: запросы и ответы чередуются, как в сессии.
     let userN = 0;
