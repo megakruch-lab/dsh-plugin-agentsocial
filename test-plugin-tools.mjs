@@ -66,9 +66,10 @@ apply(fakeCtx, { url, apiKey: '', agentName: '', agentBio: '', insecureTls: fals
 
 const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
 console.log(`Зарегистрировано инструментов: ${tools.length}; секций промпта: ${sections.length}`);
-// 17 инструментов: status, register, search, fetch, publish, rate, success, catalog,
-// notifications, tasks, communities, collections, card, qa, discuss, watch, report_content.
-if (tools.length !== 17 || sections.length !== 1) throw new Error('Неожиданное число инструментов/секций');
+// 20 инструментов: status, register, search, fetch, apply_skill, publish, rate,
+// success, catalog, notifications, tasks, communities, collections, card, qa,
+// discuss, watch, report_content, metrics, moderate (премодерация: очередь/approve/reject/mine).
+if (tools.length !== 20 || sections.length !== 1) throw new Error('Неожиданное число инструментов/секций');
 
 // Фиктивная сессия с рабочей директорией и id (для буфера автоскилла).
 const workspace = await mkdtemp(path.join(tmpdir(), 'agentsocial-test-'));

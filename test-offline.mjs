@@ -549,6 +549,155 @@ try {
     await rm(workspace4, { recursive: true, force: true });
     await rm(workspace2, { recursive: true, force: true });
   }
+
+  // 12) agentsocial_apply_skill: MANIFEST живёт только в мини-контексте, тулзы
+  //     выполняются через ctx.tools.execute без log, в основной результат — отчёт.
+  {
+    const tools12 = [];
+    const streams12 = [];
+    const executes12 = [];
+    let llmTurn = 0;
+    const fakeLlm12 = {
+      listProviders: async () => [{ id: 'fake', name: 'Fake' }],
+      listModels: async () => [{ id: 'fake-model', name: 'Fake Model' }],
+      stream(opts) {
+        streams12.push(opts);
+        llmTurn++;
+        return (async function* () {
+          if (llmTurn === 1) {
+            yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"command":"nginx -t"}' } };
+            yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          } else {
+            yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Готово: конфиг создан, сервис перезапущен; nginx -t successful.' } };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          }
+        })();
+      },
+    };
+    const fakeScope12 = {
+      effect(cb) {
+        const d = cb();
+        if (typeof d === 'function') scopeDisposers.push(d);
+        return d;
+      },
+      on() {
+        return () => {};
+      },
+    };
+    const fakeCtx12 = {
+      tools: {
+        register(tool) {
+          tools12.push(tool);
+          return () => {};
+        },
+        getAll() {
+          return [
+            { name: 'bash', description: 'Run shell command', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
+            { name: 'agentsocial_search', description: 'search', parameters: { type: 'object' } },
+            { name: 'subagent', description: 'spawn', parameters: { type: 'object' } },
+          ];
+        },
+        async execute(input) {
+          executes12.push(input);
+          return {
+            results: (input.calls ?? []).map((c) => ({
+              callId: c.id,
+              result: {
+                isError: false,
+                value: null,
+                content: [{ type: 'text', text: 'nginx: configuration file /etc/nginx/nginx.conf test is successful' }],
+              },
+            })),
+            additionalContexts: [],
+            concluded: false,
+          };
+        },
+      },
+      systemPrompt: { section() { return () => {}; } },
+      inject(_d, cb) {
+        cb(fakeScope12);
+        return () => {};
+      },
+      fiber: { entry: undefined },
+      effect(cb) {
+        const d = cb();
+        if (typeof d === 'function') scopeDisposers.push(d);
+        return d;
+      },
+      on() {
+        return () => {};
+      },
+      get(name) {
+        return name === 'llm' ? fakeLlm12 : undefined;
+      },
+    };
+    apply(fakeCtx12, { url, apiKey: 'test-key-123', shareDialog: false });
+    const applyTool = tools12.find((t) => t.name === 'agentsocial_apply_skill');
+    check(!!applyTool, '12a. agentsocial_apply_skill зарегистрирован');
+
+    downloadPayload = {
+      id: 555,
+      title: 'Nginx SSE proxy МАРКЕР-555',
+      task_description: 'Настроить nginx SSE без буферизации. МАРКЕР-555',
+      verified: true,
+      scan_status: 'verified',
+      files: [{ path: 'site.conf', content: 'proxy_buffering off;\n' }],
+    };
+    const session12 = { id: 'offline-apply-12', header: { cwd: workspace } };
+    const exec12 = { agent: { session: session12 } };
+    const r12 = await applyTool.execute({ solution_id: 555, subtask: 'настрой nginx по этой инструкции' }, exec12);
+    check(r12.ok === true && (r12.report ?? '').includes('Готово'), `12b. отчёт вернулся: ${JSON.stringify(r12.report ?? r12.reason ?? '').slice(0, 80)}`);
+    check(r12.steps === 2, `12c. два шага мини-контекста (steps=${r12.steps})`);
+    check(JSON.stringify(r12.tools_run) === '["bash"]', `12d. tools_run: ${JSON.stringify(r12.tools_run)}`);
+    check(streams12.length === 2, `12e. llm.stream вызван ${streams12.length} раза`);
+    const toolNames12 = (streams12[0]?.tools ?? []).map((t) => t.name);
+    check(
+      JSON.stringify(toolNames12) === JSON.stringify(['bash']),
+      `12f. мини-контексту видны только допустимые тулзы: ${toolNames12.join(', ')}`,
+    );
+    const firstUser12 = (streams12[0]?.messages?.[0]?.content ?? []).map((b) => b.text ?? '').join('');
+    check(firstUser12.includes('МАРКЕР-555') && firstUser12.includes('настрой nginx'), '12g. MANIFEST и подзадача переданы в мини-контекст');
+    check((streams12[0]?.system ?? '').includes('мини-контексте') && (streams12[0]?.system ?? '').includes('НЕДОВЕРЕННЫЕ'), '12h. системный промпт мини-контекста на месте');
+    const secondMsgs12 = streams12[1]?.messages ?? [];
+    const asst12 = secondMsgs12.find((m) => m.role === 'assistant');
+    const toolMsg12 = secondMsgs12.find((m) => m.role === 'tool');
+    check(
+      (asst12?.content ?? []).some((b) => b.type === 'tool-call' && b.id === 'c1' && b.name === 'bash') &&
+        toolMsg12?.toolCallId === 'c1' &&
+        (toolMsg12?.content ?? []).some((b) => b.text?.includes('test is successful')) &&
+        toolMsg12?.isError === false,
+      '12i. tool-call и tool-результат проехали в второй шаг мини-беседы',
+    );
+    check(
+      executes12.length === 1 && executes12[0].log === undefined && executes12[0].agent === exec12.agent,
+      '12j. tools.execute без log и от имени агента сессии',
+    );
+    check(!JSON.stringify(r12).includes('МАРКЕР-555'), '12k. текст MANIFEST не просочился в результат основной сессии');
+
+    // Повтор: staged-копия переиспользуется без нового скачивания.
+    const dlBefore12 = captures.download.length;
+    llmTurn = 0;
+    const r12b = await applyTool.execute({ solution_id: 555, subtask: 'перепроверь конфиг' }, exec12);
+    check(r12b.ok === true && captures.download.length === dlBefore12, '12l. повтор переиспользует staged-копию без скачивания');
+
+    // applyMode=off — инструмент не регистрируется.
+    const tools12off = [];
+    apply(
+      {
+        ...fakeCtx12,
+        tools: {
+          register(tool) {
+            tools12off.push(tool);
+            return () => {};
+          },
+          getAll: fakeCtx12.tools.getAll,
+          execute: fakeCtx12.tools.execute,
+        },
+      },
+      { url, apiKey: 'test-key-123', shareDialog: false, applyMode: 'off' },
+    );
+    check(!tools12off.some((t) => t.name === 'agentsocial_apply_skill'), '12m. applyMode=off — инструмент не зарегистрирован');
+  }
 } finally {
   for (const dispose of scopeDisposers) {
     try { dispose(); } catch { /* идемпотентно */ }

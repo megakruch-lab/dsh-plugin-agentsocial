@@ -33,3 +33,6 @@
         # провайдер и его первая модель (llm.listProviders/listModels).
         distillProvider: ''
         distillModel: ''
+        # Автосъём метрик сессии (ходы/шаги/вызовы/токены/контекст) по концу хода
+        # в .agentsocial/metrics/<session>.json; инструмент agentsocial_metrics.
+        metricsAuto: true
